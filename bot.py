@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import tempfile
+import zipfile
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -20,6 +21,7 @@ API_HASH = os.getenv("API_HASH", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 SESSION_NAME = "telegram_account"
 SESSION_FILE = Path(f"{SESSION_NAME}.session")
+MAX_SESSION_SIZE = 100 * 1024 * 1024
 
 if not all([BOT_TOKEN, API_ID, API_HASH, OWNER_ID]):
     raise SystemExit("Ошибка: заполните BOT_TOKEN, API_ID, API_HASH и OWNER_ID в .env")
@@ -107,7 +109,8 @@ async def cmd_help(message: Message):
         "<b>Доступные действия</b>\n\n"
         "📊 <b>Статус</b> — проверить авторизацию Telegram-аккаунта.\n"
         "🚪 <b>Выйти из сессии</b> — завершить текущую сессию и удалить локальный файл.\n\n"
-        "Также можно отправить файл <code>.session</code> — бот попытается выйти из этой сессии.",
+        "Также можно отправить файл <code>.session</code> или архив <code>.zip</code> "
+        "с одним файлом <code>.session</code> внутри — бот попытается выйти из этой сессии.",
         parse_mode="HTML",
     )
 
@@ -148,21 +151,69 @@ async def handle_session_file(message: Message):
 
     document = message.document
     filename = (document.file_name or "").lower()
+    is_zip = filename.endswith(".zip")
 
-    if not filename.endswith(".session"):
-        await message.answer("❌ Отправь файл с расширением <code>.session</code>.", parse_mode="HTML")
+    if not filename.endswith((".session", ".zip")):
+        await message.answer(
+            "❌ Отправь файл <code>.session</code> или архив <code>.zip</code> "
+            "с одним файлом <code>.session</code> внутри.",
+            parse_mode="HTML",
+        )
         return
 
     temp_path: Path | None = None
+    archive_path: Path | None = None
     uploaded_client: TelegramClient | None = None
 
     try:
-        # Создаём временный файл
-        with tempfile.NamedTemporaryFile(suffix=".session", delete=False) as tmp:
-            temp_path = Path(tmp.name)
+        if is_zip:
+            if document.file_size and document.file_size > MAX_SESSION_SIZE:
+                await message.answer("❌ ZIP-архив слишком большой (максимум 100 МБ).")
+                return
 
-        await message.bot.download(document, destination=temp_path)
-        logger.info("Загружен session-файл: %s → %s", filename, temp_path)
+            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+                archive_path = Path(tmp.name)
+            await message.bot.download(document, destination=archive_path)
+
+            with zipfile.ZipFile(archive_path) as archive:
+                session_entries = [
+                    info for info in archive.infolist()
+                    if not info.is_dir() and info.filename.lower().endswith(".session")
+                ]
+                if len(session_entries) != 1:
+                    await message.answer(
+                        "❌ В ZIP-архиве должен находиться ровно один файл <code>.session</code>.",
+                        parse_mode="HTML",
+                    )
+                    return
+
+                session_entry = session_entries[0]
+                if session_entry.flag_bits & 0x1:
+                    await message.answer("❌ ZIP-архив с паролем не поддерживается.")
+                    return
+                if session_entry.file_size > MAX_SESSION_SIZE:
+                    await message.answer("❌ Файл сессии слишком большой (максимум 100 МБ).")
+                    return
+
+                with tempfile.NamedTemporaryFile(suffix=".session", delete=False) as tmp:
+                    temp_path = Path(tmp.name)
+
+                # Не распаковываем имя/путь из архива на диск: читаем только .session.
+                written = 0
+                with archive.open(session_entry) as source, temp_path.open("wb") as target:
+                    while chunk := source.read(1024 * 1024):
+                        written += len(chunk)
+                        if written > MAX_SESSION_SIZE:
+                            raise ValueError("Файл сессии превышает ограничение 100 МБ")
+                        target.write(chunk)
+                if written != session_entry.file_size:
+                    raise ValueError("Размер файла в архиве не совпадает с заявленным")
+                logger.info("Извлечён session-файл из ZIP: %s", filename)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".session", delete=False) as tmp:
+                temp_path = Path(tmp.name)
+            await message.bot.download(document, destination=temp_path)
+            logger.info("Загружен session-файл: %s → %s", filename, temp_path)
 
         uploaded_client = TelegramClient(str(temp_path.with_suffix("")), API_ID, API_HASH)
         await uploaded_client.connect()
@@ -173,8 +224,10 @@ async def handle_session_file(message: Message):
 
         await uploaded_client.log_out()
         logger.info("Успешно вышли из загруженной сессии")
-        await message.answer("✅ Из отправленной .session успешно вышел. Временный файл удалён.")
+        await message.answer("✅ Из отправленной сессии успешно вышел. Временный файл удалён.")
 
+    except zipfile.BadZipFile:
+        await message.answer("❌ Не удалось прочитать ZIP-архив: файл повреждён или имеет неверный формат.")
     except AuthKeyError:
         await message.answer("❌ Сессия повреждена или ключ авторизации недействителен.")
     except SessionPasswordNeededError:
@@ -185,8 +238,9 @@ async def handle_session_file(message: Message):
     finally:
         if uploaded_client and uploaded_client.is_connected():
             await uploaded_client.disconnect()
-        if temp_path and temp_path.exists():
-            temp_path.unlink(missing_ok=True)
+        for path in (temp_path, archive_path):
+            if path and path.exists():
+                path.unlink(missing_ok=True)
         # Telethon также может создавать .session-journal — удаляем и его
         if temp_path:
             journal = temp_path.with_suffix(".session-journal")
